@@ -280,8 +280,9 @@ mirror your input to all of them at the same time.
 shows in Androidbox, and you use it with the same mouse, keyboard, keymaps, controller, macros, shared
 clipboard, screenshots and recordings as the emulator. Turn on USB debugging in the phone's Developer
 options and plug it in, or use Wireless debugging and type the address the phone shows (and, the first
-time, the pairing code). Stopping the instance only stops showing the phone; the phone stays on, and
-removing it from Androidbox touches nothing on it.
+time, the pairing code). The phone's sound plays on the PC while it's connected (Android 11 and newer), and
+muting the instance silences it there. Stopping the instance only stops showing the phone; the phone stays
+on, and removing it from Androidbox touches nothing on it.
 
 This uses [scrcpy](https://github.com/Genymobile/scrcpy)'s server, which Androidbox downloads from
 GitHub the first time, checks against a fixed checksum, and copies to the phone while it's connected.

@@ -48,6 +48,23 @@ class Reading(unittest.TestCase):
         self.assertEqual(mirror.packed_rows(padded, 8, 2, 2), bytes([1] * 6 + [2] * 6))
         self.assertEqual(mirror.packed_rows(bytes(12), 6, 2, 2), bytes(12))
 
+    def test_decoded_frames_become_rgb_at_any_width(self):
+        # 64 pixels wide has no row padding, 62 does: both must come out as packed rows, resized when asked
+        for width in (64, 62):
+            frame = mirror.av.VideoFrame(width, 32, "yuv420p")
+            data, out_width, out_height = mirror.rgb_frame(frame)
+            self.assertEqual((len(data), out_width, out_height), (width * 32 * 3, width, 32))
+            data, out_width, out_height = mirror.rgb_frame(frame, 30, 16)
+            self.assertEqual((len(data), out_width, out_height), (30 * 16 * 3, 30, 16))
+
+    def test_sound_arrives_in_whole_samples(self):
+        session = mirror.Session("serial")
+        session.sound = mock.Mock()
+        session.sound.recv.side_effect = [b"\x01\x02\x03", b"\x04\x05\x06\x07\x08\x09", b""]
+        heard = []
+        session.play(heard.append)
+        self.assertEqual(heard, [b"\x01\x02\x03\x04\x05\x06\x07\x08"])
+
     def test_fit(self):
         self.assertEqual(mirror.fit(1080, 2400, 500, 500), (225, 500))
         self.assertEqual(mirror.fit(2400, 1080, 1000, 2000), (1000, 450))

@@ -2,9 +2,9 @@
 gamepad and macros sent back to it.
 
 It uses scrcpy's server (https://github.com/Genymobile/scrcpy, Apache 2.0), a small Java program adb runs on the
-phone. It records the screen with the phone's own video encoder and takes input over a second socket. The H.264
-stream it sends is decoded with PyAV (ffmpeg's decoder, which its wheels bundle) into plain RGB frames, the same
-kind the emulator's own stream hands over."""
+phone. It records the screen with the phone's own video encoder, sends the phone's sound over a second socket and
+takes input over a third. The H.264 stream it sends is decoded with PyAV (ffmpeg's decoder, which its wheels bundle)
+into plain RGB frames, the same kind the emulator's own stream hands over, and the sound plays through SDL."""
 import contextlib
 import hashlib
 import queue
@@ -16,6 +16,7 @@ import subprocess
 import threading
 import time
 import urllib.request
+import warnings
 
 import av
 
@@ -32,6 +33,13 @@ REMOTE_SERVER = "/data/local/tmp/androidbox-scrcpy-server.jar"
 MAX_SIZE = 1920
 MAX_FPS = 60
 CONNECT_WAIT = 15
+# The sound scrcpy's raw codec sends: 48 kHz, 16-bit, stereo
+AUDIO_RATE = 48000
+AUDIO_FRAME = 4
+# Sound is held back this long before it starts so small hiccups in the stream don't make it crackle, and dropped
+# once more than AUDIO_MOST has piled up, which keeps it in step with the picture
+AUDIO_START = AUDIO_RATE * AUDIO_FRAME * 60 // 1000
+AUDIO_MOST = AUDIO_RATE * AUDIO_FRAME * 250 // 1000
 
 # Control messages, from scrcpy's ControlMessage.java
 INJECT_KEYCODE = 0
@@ -169,14 +177,17 @@ def read_device_message(stream):
 
 def packed_rows(data, stride, width, height):
     """Pixel rows without the padding a decoder leaves at the end of each one"""
-    if stride == width * 3:
-        return bytes(data[:stride * height])
+    # PyAV's planes can't be sliced themselves, only through a memoryview
     view = memoryview(data)
+    if stride == width * 3:
+        return bytes(view[:stride * height])
     return b"".join(view[line * stride:line * stride + width * 3] for line in range(height))
 
 
-def rgb_frame(frame):
-    rgb = frame.reformat(format="rgb24")
+def rgb_frame(frame, width=None, height=None):
+    """A decoded frame as packed RGB rows, resized to width by height on the way if they're given: ffmpeg converts
+    and resizes in one pass, which costs less than converting at full size and resizing after"""
+    rgb = frame.reformat(width=width, height=height, format="rgb24", interpolation="AREA")
     plane = rgb.planes[0]
     return packed_rows(plane, plane.line_size, rgb.width, rgb.height), rgb.width, rgb.height
 
@@ -185,21 +196,6 @@ def fit(width, height, most_width, most_height):
     """The largest size with the frame's shape that fits inside most_width by most_height"""
     factor = min(most_width / width, most_height / height)
     return max(1, round(width * factor)), max(1, round(height * factor))
-
-
-def scale(data, width, height, new_width, new_height):
-    from PySide6.QtCore import Qt
-    from PySide6.QtGui import QImage
-    image = QImage(data, width, height, width * 3, QImage.Format.Format_RGB888)
-    scaled = image.scaled(new_width, new_height, Qt.AspectRatioMode.IgnoreAspectRatio,
-                          Qt.TransformationMode.SmoothTransformation)
-    if scaled.bytesPerLine() != new_width * 3:
-        scaled = scaled.convertToFormat(QImage.Format.Format_RGB888)
-    rows = bytes(scaled.constBits())
-    stride = scaled.bytesPerLine()
-    if stride != new_width * 3:
-        rows = b"".join(rows[line * stride:line * stride + new_width * 3] for line in range(new_height))
-    return rows, new_width, new_height
 
 
 def free_port():
@@ -212,12 +208,58 @@ def adb_command(serial, *args):
     return [str(paths.ADB), "-s", serial, *args]
 
 
-class Session:
-    """One run of scrcpy's server on the phone, with its video and control sockets"""
+class Speaker:
+    """Plays the phone's sound on the PC through SDL, which Androidbox already brings for gamepads"""
 
-    def __init__(self, serial, log=None):
+    lock = threading.Lock()
+
+    def __init__(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            import sdl2
+        self.sdl = sdl2
+        with Speaker.lock:
+            if sdl2.SDL_InitSubSystem(sdl2.SDL_INIT_AUDIO) != 0:
+                raise OSError(f"SDL couldn't start its sound: {sdl2.SDL_GetError().decode(errors='replace')}")
+            wanted = sdl2.SDL_AudioSpec(AUDIO_RATE, sdl2.AUDIO_S16LSB, 2, 1024)
+            self.device = sdl2.SDL_OpenAudioDevice(None, 0, wanted, None, 0)
+        if not self.device:
+            raise OSError(f"SDL couldn't open a sound device: {sdl2.SDL_GetError().decode(errors='replace')}")
+        self.started = False
+
+    def play(self, pcm):
+        sdl = self.sdl
+        queued = sdl.SDL_GetQueuedAudioSize(self.device)
+        if queued > AUDIO_MOST:
+            sdl.SDL_ClearQueuedAudio(self.device)
+            queued = 0
+        sdl.SDL_QueueAudio(self.device, pcm, len(pcm))
+        if not self.started and queued + len(pcm) >= AUDIO_START:
+            self.started = True
+            sdl.SDL_PauseAudioDevice(self.device, 0)
+
+    def close(self):
+        if self.device:
+            self.sdl.SDL_CloseAudioDevice(self.device)
+            self.device = 0
+
+
+def open_speaker():
+    try:
+        return Speaker()
+    except Exception:
+        # No sound device or no SDL: the phone keeps its own sound
+        return None
+
+
+class Session:
+    """One run of scrcpy's server on the phone, with its video, audio and control sockets"""
+
+    def __init__(self, serial, log=None, audio=False):
         self.serial = serial
         self.log = log
+        self.audio = audio
+        self.sound = None
         self.scid = random.randrange(1, 0x7fffffff)
         self.port = None
         self.server = None
@@ -239,7 +281,9 @@ class Session:
         code, output = self.adb("forward", f"tcp:{self.port}", name, timeout=10)
         if code != 0:
             raise OSError(f"adb couldn't forward a port to the phone: {emulator.last_line(output)}")
-        options = [f"scid={self.scid:08x}", "log_level=info", "tunnel_forward=true", "audio=false",
+        # With audio on, scrcpy takes the phone's whole sound output, so it plays on the PC instead of the phone
+        audio = ["audio=true", "audio_codec=raw"] if self.audio else ["audio=false"]
+        options = [f"scid={self.scid:08x}", "log_level=info", "tunnel_forward=true", *audio,
                    "control=true", "cleanup=true", f"max_size={MAX_SIZE}", f"max_fps={MAX_FPS}",
                    "video_codec=h264", "send_device_meta=false", "send_frame_meta=false",
                    "send_stream_meta=false", "clipboard_autosync=true", "stay_awake=true", "power_on=true"]
@@ -254,6 +298,10 @@ class Session:
             if log is not subprocess.DEVNULL:
                 log.close()
         self.video = self.connect_video()
+        # scrcpy takes its sockets in this order: video, audio, control
+        if self.audio:
+            self.sound = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+            self.sound.settimeout(None)
         self.control = socket.create_connection(("127.0.0.1", self.port), timeout=5)
         self.control.settimeout(None)
         self.control.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -287,8 +335,8 @@ class Session:
                 self.control.sendall(message)
 
     def stream(self, on_frame):
-        """Decodes the video until the session ends, handing each frame to on_frame(rgb, width, height). Each
-        frame keeps the size the phone sent, so turning it sideways makes wider frames instead of squashed ones"""
+        """Decodes the video until the session ends, handing each decoded frame to on_frame. Each frame keeps the
+        size the phone sent, so turning it sideways makes wider frames instead of squashed ones"""
         decoder = av.CodecContext.create("h264", "r")
         decoder.flags |= av.codec.context.Flags.low_delay
         try:
@@ -298,8 +346,25 @@ class Session:
                     break
                 for packet in decoder.parse(chunk):
                     for frame in decoder.decode(packet):
-                        on_frame(*rgb_frame(frame))
+                        on_frame(frame)
         except (OSError, ValueError, av.error.FFmpegError):
+            pass
+
+    def play(self, on_sound):
+        """Hands the phone's sound to on_sound(pcm) as it arrives, in whole samples, until the session ends. A
+        phone too old to share its sound (before Android 11) closes this socket straight away"""
+        rest = b""
+        try:
+            while not self.closed:
+                chunk = self.sound.recv(1 << 14)
+                if not chunk:
+                    break
+                chunk = rest + chunk
+                whole = len(chunk) - len(chunk) % AUDIO_FRAME
+                rest = chunk[whole:]
+                if whole:
+                    on_sound(chunk[:whole])
+        except OSError:
             pass
 
     def listen(self, on_message):
@@ -315,7 +380,7 @@ class Session:
 
     def close(self):
         self.closed = True
-        for connection in (self.video, self.control):
+        for connection in (self.video, self.sound, self.control):
             if connection:
                 with contextlib.suppress(OSError):
                     connection.shutdown(socket.SHUT_RDWR)
@@ -345,19 +410,28 @@ class PhoneBridge:
         self.wanted = None
         self.target = None
         self.on_clipboard = None
+        # The newest decoded frame, and the one waiting to be drawn. Frames are only converted for drawing on their
+        # own thread, newest first, so a slow moment skips frames instead of falling further and further behind
         self.latest = None
+        self.waiting = None
+        self.arrived = threading.Event()
         self.frame_size = (instance.width, instance.height)
         self.held = {}
         self.meta = 0
         self.failure = None
         # Set once the stream stops on its own: the phone was unplugged or locked adb out, or the server quit
         self.ended = False
+        self.speaker = None
         self.session = Session(instance.serial, log)
         self.ready = threading.Event()
         threading.Thread(target=self.run, daemon=True).start()
         threading.Thread(target=self.deliver, daemon=True).start()
+        threading.Thread(target=self.draw, daemon=True).start()
 
     def run(self):
+        # Only ask the phone for its sound when the PC can play it, so a PC without a sound device leaves it there
+        self.speaker = open_speaker()
+        self.session.audio = self.speaker is not None
         try:
             self.session.start()
         except Exception as error:
@@ -367,23 +441,41 @@ class PhoneBridge:
             return
         self.ready.set()
         threading.Thread(target=lambda: self.session.listen(self.message), daemon=True).start()
+        if self.session.sound:
+            threading.Thread(target=lambda: self.session.play(self.sound), daemon=True).start()
         self.session.stream(self.frame)
         self.ended = True
 
-    def frame(self, data, width, height):
-        self.frame_size = (width, height)
-        self.latest = (data, width, height)
-        self.show(data, width, height)
+    def frame(self, frame):
+        self.frame_size = (frame.width, frame.height)
+        self.latest = frame
+        self.waiting = frame
+        self.arrived.set()
 
-    def show(self, data, width, height):
+    def draw(self):
+        while True:
+            self.arrived.wait()
+            self.arrived.clear()
+            if self.closed:
+                return
+            frame, self.waiting = self.waiting, None
+            if frame is not None:
+                with contextlib.suppress(ValueError, av.error.FFmpegError):
+                    self.show(frame)
+
+    def show(self, frame):
         on_frame, wanted, target = self.on_frame, self.wanted, self.target
         if not on_frame or (wanted and not wanted()):
             return
         # The phone view draws a frame at the size it arrives, the way the emulator sends it: fitted to the view
-        fitted = fit(width, height, *target) if target else (width, height)
-        if fitted != (width, height):
-            data, width, height = scale(data, width, height, *fitted)
-        on_frame(data, width, height, 0, 3)
+        fitted = fit(frame.width, frame.height, *target) if target else (frame.width, frame.height)
+        on_frame(*rgb_frame(frame, *fitted), 0, 3)
+
+    def sound(self, pcm):
+        speaker = self.speaker
+        # Muting the instance keeps the PC quiet; the phone stays quiet too, since its sound comes here
+        if speaker and not self.instance.muted:
+            speaker.play(pcm)
 
     def message(self, kind, value):
         if kind == DEVICE_CLIPBOARD and self.on_clipboard:
@@ -480,9 +572,9 @@ class PhoneBridge:
         self.target = (width, height)
         self.wanted = wanted
         self.on_frame = on_frame
-        latest = self.latest
-        if latest:
-            threading.Thread(target=lambda: self.show(*latest), daemon=True).start()
+        if self.latest is not None:
+            self.waiting = self.latest
+            self.arrived.set()
 
     def unwatch(self):
         self.on_frame = None
@@ -505,11 +597,11 @@ class PhoneBridge:
         from PySide6.QtCore import Qt
         from PySide6.QtGui import QImage
         latest = self.latest
-        if not latest:
+        if latest is None:
             image = QImage()
             image.loadFromData(self.screencap(8))
         else:
-            data, frame_width, frame_height = latest
+            data, frame_width, frame_height = rgb_frame(latest)
             image = QImage(data, frame_width, frame_height, frame_width * 3, QImage.Format.Format_RGB888).copy()
         return image.scaled(width, height, Qt.AspectRatioMode.KeepAspectRatio,
                             Qt.TransformationMode.SmoothTransformation)
@@ -561,7 +653,13 @@ class PhoneBridge:
         self.closed = True
         self.unwatch()
         self.outbox.put(None)
-        threading.Thread(target=self.session.close, daemon=True).start()
+        self.arrived.set()
+
+        def finish():
+            self.session.close()
+            if self.speaker:
+                self.speaker.close()
+        threading.Thread(target=finish, daemon=True).start()
 
 
 # Finding phones
@@ -689,6 +787,11 @@ class RealPhone(emulator.Emulator):
         pass
 
     def map_gamepad(self):
+        pass
+
+    def set_music_muted(self, muted):
+        # The phone's sound plays on the PC, which muting the instance silences there (PhoneBridge.sound). Muting
+        # the phone itself would also turn on Do Not Disturb, which is the owner's own setting
         pass
 
     def set_frame_rate(self, fps):
