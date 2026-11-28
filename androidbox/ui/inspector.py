@@ -23,7 +23,8 @@ def short(package):
 
 class Inspector(QWidget):
     """The things you reach for while a game is running, beside it instead of a page away: saved states,
-    keeping the game running, a daily schedule, network conditions and macros."""
+    keeping the game running, a daily schedule, network conditions and macros. Real phones skip saved states
+    and network conditions, which only an emulator can do."""
 
     def __init__(self, host):
         super().__init__()
@@ -66,15 +67,17 @@ class Inspector(QWidget):
                 item.widget().deleteLater()
         self.layout_.addWidget(label(instance.name, "Subheading"))
 
-        chosen = combo([(name, name) for name in states] or [("None saved yet", "")], states[0] if states else "")
-        chosen.setEnabled(bool(states))
-        load = button("Load", lambda: host.load_snapshot(controller, chosen.currentData()), kind="secondary")
-        load.setEnabled(bool(states))
-        remove = button("Delete", lambda: host.delete_snapshot(controller, chosen.currentData()), kind="secondary")
-        remove.setEnabled(bool(states))
-        self.layout_.addWidget(card(
-            label("Saved states", "Section"), chosen, row(load, remove, None),
-            button("Save current state", lambda: host.save_snapshot(controller)), spacing=10))
+        # A real phone can't save states or fake network conditions, so it only gets the sections that work on it
+        if not instance.real:
+            chosen = combo([(name, name) for name in states] or [("None saved yet", "")], states[0] if states else "")
+            chosen.setEnabled(bool(states))
+            load = button("Load", lambda: host.load_snapshot(controller, chosen.currentData()), kind="secondary")
+            load.setEnabled(bool(states))
+            remove = button("Delete", lambda: host.delete_snapshot(controller, chosen.currentData()), kind="secondary")
+            remove.setEnabled(bool(states))
+            self.layout_.addWidget(card(
+                label("Saved states", "Section"), chosen, row(load, remove, None),
+                button("Save current state", lambda: host.save_snapshot(controller)), spacing=10))
 
         game = controller.package
         keep = Toggle(bool(instance.keep_running))
@@ -93,9 +96,11 @@ class Inspector(QWidget):
             row(label(f"Keep {what} running", "Muted", wrap=True), None, keep),
             divider(), label("Start and stop every day", "Small"), row(*times, spacing=10), spacing=10))
 
-        network = combo([(name, key) for key, (name, _, _) in instances.NETWORK_PROFILES.items()], instance.network)
-        network.currentIndexChanged.connect(lambda: controller.set_network(network.currentData()))
-        self.layout_.addWidget(card(label("Network", "Section"), network, spacing=10))
+        if not instance.real:
+            network = combo([(name, key) for key, (name, _, _) in instances.NETWORK_PROFILES.items()],
+                            instance.network)
+            network.currentIndexChanged.connect(lambda: controller.set_network(network.currentData()))
+            self.layout_.addWidget(card(label("Network", "Section"), network, spacing=10))
 
         if macro_names:
             plays = [row(label(name, "Muted"), None,
