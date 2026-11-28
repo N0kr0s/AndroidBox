@@ -243,15 +243,22 @@ class Controller(QObject):
         if failure and failure != self.phone_failure:
             self.notify.emit(f"{self.instance.name}: {failure}", "bad")
         self.phone_failure = failure
-        token = self.token
-        self.detach()
-        self.attach(token)
+        self.remirror(self.package)
         return True
 
-    def attach(self, token):
+    def remirror(self, bring=None):
+        """Starts a real phone's stream again, moving bring onto its separate screen if it uses one. Ending the old
+        stream sent that app back to the phone's own screen"""
+        token = self.token
+        self.detach()
+        self.attach(token, bring)
+
+    def attach(self, token, bring=None):
         self.token = token
         if self.instance.real:
-            self.bridge = mirror.PhoneBridge(self.instance, log=paths.LOGS / f"{self.instance.id}-mirror.log")
+            bring = bring or self.instance.keep_running or None
+            self.bridge = mirror.PhoneBridge(self.instance, log=paths.LOGS / f"{self.instance.id}-mirror.log",
+                                             bring=bring)
         else:
             self.bridge = Bridge(self.instance.grpc_port, token,
                                  frames=paths.FRAMES / f"androidbox-{self.instance.id}.frame")
@@ -626,6 +633,18 @@ class Controller(QObject):
     def set_autostart(self, enabled):
         self.instance.autostart = enabled
         self.save()
+
+    def set_separate_screen(self, enabled):
+        self.instance.separate_screen = enabled
+        self.save()
+        if not (self.on and self.bridge):
+            return
+        package = self.package
+        self.remirror(package)
+        if not enabled and package:
+            # The game lands behind whatever the phone shows, so bring it to the front there once it has moved
+            QTimer.singleShot(3000, lambda: self.on and background(lambda: self.emulator.launch(package)))
+        self.changed.emit()
 
     def set_muted(self, muted):
         self.instance.muted = muted

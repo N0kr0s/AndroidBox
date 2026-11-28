@@ -1,3 +1,4 @@
+import math
 import queue
 import threading
 import time
@@ -26,6 +27,11 @@ TILT_DEGREES = 25.0
 TILT_STEP = 0.25
 TILT_INTERVAL = 0.016
 DIRECTION_NAMES = ["up", "left", "down", "right"]
+# Controls whose reach is drawn as a ring, which can be resized by dragging its edge
+SIZED = (*keymap.FOUR_KEYS, "skill")
+# Keys that belong to the desktop and are never bound: Meta opens the start menu
+UNBINDABLE = {"Meta", "Super", "Hyper"}
+
 HINTS = {
     None: "Click to place a key. Drag to move, right-click to remove, scroll to resize.",
     "aim": "Press the key that turns shooting mode on and off. Scroll to change sensitivity.",
@@ -291,6 +297,8 @@ class PhoneView(QWidget):
         self.gestures = Gestures(self)
         self.tilter = Tilter(self)
         self.dragging_end = False
+        self.resizing = False
+        self.wheel_steps = 0.0
         self.edit_bar = EditBar(self)
         self.scroller = Scroller(self)
 
@@ -639,9 +647,18 @@ class PhoneView(QWidget):
 
     def mouseMoveEvent(self, event):
         if self.editing:
+            if not self.dragging:
+                edge = any(self.edge_at(control, event.position()) for control in self.controls)
+                self.setCursor(Qt.CursorShape.SizeFDiagCursor if edge else Qt.CursorShape.ArrowCursor)
             if self.dragging and self.selected is not None:
                 control = self.controls[self.selected]
-                if self.dragging_end:
+                if self.resizing:
+                    center, _ = self.ring(control)
+                    offset = event.position() - center
+                    rect = self.frame_rect()
+                    control.size = min(0.3, max(0.04, math.hypot(offset.x(), offset.y())
+                                                / min(rect.width(), rect.height())))
+                elif self.dragging_end:
                     control.x2, control.y2 = self.normalized(event.position())
                 else:
                     control.x, control.y = self.normalized(event.position())
@@ -661,6 +678,7 @@ class PhoneView(QWidget):
             if self.dragging:
                 self.dragging = False
                 self.dragging_end = False
+                self.resizing = False
                 self.save_controls()
             return
         if self.shooting:
@@ -675,7 +693,13 @@ class PhoneView(QWidget):
     def wheelEvent(self, event):
         if self.editing:
             if self.selected is not None:
-                self.resize_control(self.controls[self.selected], event.angleDelta().y() / 120)
+                # Shift (and Alt on some desktops) turns the wheel sideways, so either direction counts
+                delta = event.angleDelta()
+                self.wheel_steps += (delta.y() or delta.x()) / 120
+                steps = int(self.wheel_steps)
+                if steps:
+                    self.wheel_steps -= steps
+                    self.resize_control(self.controls[self.selected], steps)
             return
         if not self.bridge:
             return
@@ -841,6 +865,7 @@ class PhoneView(QWidget):
         self.controls[:] = [control for control in self.controls if control.complete()]
         self.save_controls()
         self.edit_bar.hide()
+        self.unsetCursor()
         self.editing_changed.emit(False)
         self.update()
 
@@ -853,7 +878,7 @@ class PhoneView(QWidget):
         self.bind_step = 0
         kind = self.controls[index].kind if index is not None else None
         if kind in keymap.FOUR_KEYS:
-            hint = f"Press the key for {DIRECTION_NAMES[self.bind_step]}"
+            hint = f"Press the key for {DIRECTION_NAMES[self.bind_step]}. Drag the edge or scroll to resize"
         else:
             hint = HINTS.get(kind, "Press a key or controller button for this spot")
         self.edit_bar.hint.setText(hint)
@@ -863,8 +888,13 @@ class PhoneView(QWidget):
     def control_at(self, position):
         rect = self.frame_rect()
         span = min(rect.width(), rect.height())
+        # The selected ring's edge comes first, so it can be grabbed even where another control overlaps
+        if self.selected is not None and self.edge_at(self.controls[self.selected], position):
+            return self.selected, False
         for index in reversed(range(len(self.controls))):
             control = self.controls[index]
+            if self.edge_at(control, position):
+                return index, False
             if control.kind == "swipe":
                 end_u, end_v = control.end()
                 tip = QPointF(rect.left() + end_u * rect.width(), rect.top() + end_v * rect.height())
@@ -876,9 +906,22 @@ class PhoneView(QWidget):
                 return index, False
         return None, False
 
+    def ring(self, control):
+        rect = self.frame_rect()
+        center = QPointF(rect.left() + control.x * rect.width(), rect.top() + control.y * rect.height())
+        return center, control.size * min(rect.width(), rect.height())
+
+    def edge_at(self, control, position):
+        if control.kind not in SIZED:
+            return False
+        center, radius = self.ring(control)
+        offset = position - center
+        return abs(math.hypot(offset.x(), offset.y()) - radius) <= 8
+
     def edit_press(self, event):
         index, tip = self.control_at(event.position())
         self.dragging_end = tip
+        self.resizing = index is not None and self.edge_at(self.controls[index], event.position())
         if event.button() == Qt.MouseButton.RightButton:
             if index is not None:
                 del self.controls[index]
@@ -903,13 +946,14 @@ class PhoneView(QWidget):
             self.bind(key_name(event))
 
     def bind(self, name):
-        if self.selected is None:
+        if self.selected is None or name in UNBINDABLE:
             return
         control = self.controls[self.selected]
         if control.kind in keymap.FOUR_KEYS:
             control.keys[self.bind_step] = name
             self.bind_step = (self.bind_step + 1) % 4
-            self.edit_bar.hint.setText(f"Press the key for {DIRECTION_NAMES[self.bind_step]}")
+            self.edit_bar.hint.setText(f"Press the key for {DIRECTION_NAMES[self.bind_step]}. "
+                                       "Drag the edge or scroll to resize")
         else:
             control.key = name
         self.save_controls()
