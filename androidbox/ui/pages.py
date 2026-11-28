@@ -783,6 +783,17 @@ class SettingsPage(Page):
                       divider(),
                       setting("Start with Androidbox", "Shows the phone whenever Androidbox opens, if it's "
                                                        "connected.", autostart)))
+        separate = Toggle(instance.separate_screen)
+        separate.toggled.connect(controller.set_separate_screen)
+        self.add(card(label("Separate screen", "Section"),
+                      setting("Run games on a separate screen", "Androidbox shows the game on a second screen of its "
+                                                                "own, so you can use your phone for other things "
+                                                                "while you play. The app that's open when you turn "
+                                                                "this on moves over. Open other apps from the "
+                                                                "taskbar at the bottom. Sound plays on both.",
+                              separate), divider(),
+                      label("Screenshots, recordings and keymaps follow the separate screen. Claude Code's "
+                            "Androidbox tools still see the phone's own screen.", "Muted", wrap=True)))
         keep = QLineEdit(instance.keep_running)
         keep.setPlaceholderText("com.example.game")
         keep.setMaximumWidth(260)

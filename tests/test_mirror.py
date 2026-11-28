@@ -131,5 +131,35 @@ class Translating(unittest.TestCase):
             self.assertEqual(mirror.screen_size("x"), (1008, 2244, 360))
 
 
+
+
+class SeparateScreen(unittest.TestCase):
+    DUMP = """Display #110 (activities from top to bottom):
+      topResumedActivity=ActivityRecord{147286872 u0 com.nianticlabs.pokemongo/com.nianticproject.Unity t21102}
+Display #0 (activities from top to bottom):
+    topResumedActivity=ActivityRecord{145231283 u0 com.android.chrome/org.chromium.Main t21090}
+"""
+
+    def test_top_app_per_display(self):
+        self.assertEqual(mirror.top_app_in(self.DUMP, 110), "com.nianticlabs.pokemongo")
+        self.assertEqual(mirror.top_app_in(self.DUMP, 0), "com.android.chrome")
+        self.assertIsNone(mirror.top_app_in(self.DUMP, 5))
+
+    def test_recording_from_the_stream(self):
+        import tempfile, time, av
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as folder:
+            file = Path(folder) / "clip.mp4"
+            recorder = mirror.StreamRecorder(file)
+            for _ in range(12):
+                recorder.add(av.VideoFrame(321, 240, "yuv420p"))
+                time.sleep(0.04)
+            self.assertTrue(recorder.finish())
+            with av.open(str(file)) as clip:
+                video = clip.streams.video[0]
+                self.assertEqual((video.width, video.height), (320, 240))
+                self.assertGreater(video.frames, 5)
+
+
 if __name__ == "__main__":
     unittest.main()

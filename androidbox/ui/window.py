@@ -1037,6 +1037,9 @@ class MainWindow(QMainWindow, ScreenActions):
         code.setFixedWidth(90)
         modal.add(address)
         modal.add(row(pairing, code))
+        wifi_status = label("", "Small", wrap=True)
+        wifi_status.hide()
+        modal.add(wifi_status)
         modal.cancel()
         adding = []
 
@@ -1044,6 +1047,11 @@ class MainWindow(QMainWindow, ScreenActions):
             if adding:
                 return False
             wifi = address.text().strip()
+            if not wifi and pairing.text().strip():
+                wifi_status.setText("Also type the address from the main Wireless debugging screen in the top box. "
+                                    "Its port isn't the pairing one.")
+                wifi_status.show()
+                return False
             if not wifi and not found.currentData():
                 status.setText("Pick a phone, or type its Wi-Fi address")
                 return False
@@ -1084,8 +1092,12 @@ class MainWindow(QMainWindow, ScreenActions):
 
             def failed(error):
                 adding.clear()
-                status.setText(str(error))
+                status.setText("")
+                (wifi_status if wifi else status).setText(str(error))
+                if wifi:
+                    wifi_status.show()
 
+            wifi_status.hide()
             self.run(work, done, failed)
             return False
 

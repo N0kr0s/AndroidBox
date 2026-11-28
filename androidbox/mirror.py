@@ -6,9 +6,11 @@ phone. It records the screen with the phone's own video encoder, sends the phone
 takes input over a third. The H.264 stream it sends is decoded with PyAV (ffmpeg's decoder, which its wheels bundle)
 into plain RGB frames, the same kind the emulator's own stream hands over, and the sound plays through SDL."""
 import contextlib
+import fractions
 import hashlib
 import queue
 import random
+import re
 import shutil
 import socket
 import struct
@@ -40,6 +42,11 @@ AUDIO_FRAME = 4
 # once more than AUDIO_MOST has piled up, which keeps it in step with the picture
 AUDIO_START = AUDIO_RATE * AUDIO_FRAME * 60 // 1000
 AUDIO_MOST = AUDIO_RATE * AUDIO_FRAME * 250 // 1000
+
+# Phones that show a game on a separate screen, by serial: the PhoneBridge whose session made that screen.
+# Launching, the foreground app, screenshots and recording go to it instead of the phone's own screen
+SCREENS = {}
+DISPLAY_WAIT = 5
 
 # Control messages, from scrcpy's ControlMessage.java
 INJECT_KEYCODE = 0
@@ -255,10 +262,14 @@ def open_speaker():
 class Session:
     """One run of scrcpy's server on the phone, with its video, audio and control sockets"""
 
-    def __init__(self, serial, log=None, audio=False):
+    def __init__(self, serial, log=None, audio=False, screen=None):
         self.serial = serial
         self.log = log
         self.audio = audio
+        # (width, height, density) to run on a separate virtual screen of that size instead of the phone's own
+        self.screen = screen
+        self.display = None
+        self.display_ready = threading.Event()
         self.sound = None
         self.scid = random.randrange(1, 0x7fffffff)
         self.port = None
@@ -281,22 +292,32 @@ class Session:
         code, output = self.adb("forward", f"tcp:{self.port}", name, timeout=10)
         if code != 0:
             raise OSError(f"adb couldn't forward a port to the phone: {emulator.last_line(output)}")
-        # With audio on, scrcpy takes the phone's whole sound output, so it plays on the PC instead of the phone
-        audio = ["audio=true", "audio_codec=raw"] if self.audio else ["audio=false"]
+        # With audio on, scrcpy takes the phone's whole sound output, so it plays on the PC instead of the phone.
+        # On a separate screen the phone is still in use, so its sound is copied and keeps playing there too
+        audio = ["audio=false"]
+        if self.audio:
+            audio = ["audio=true", "audio_codec=raw"]
+            if self.screen:
+                audio += ["audio_source=playback", "audio_dup=true"]
         options = [f"scid={self.scid:08x}", "log_level=info", "tunnel_forward=true", *audio,
                    "control=true", "cleanup=true", f"max_size={MAX_SIZE}", f"max_fps={MAX_FPS}",
                    "video_codec=h264", "send_device_meta=false", "send_frame_meta=false",
-                   "send_stream_meta=false", "clipboard_autosync=true", "stay_awake=true", "power_on=true"]
-        log = open(self.log, "ab") if self.log else subprocess.DEVNULL
-        try:
-            self.server = subprocess.Popen(
-                adb_command(self.serial, "shell", f"CLASSPATH={REMOTE_SERVER}", "app_process", "/",
-                            "com.genymobile.scrcpy.Server", SERVER_VERSION, *options),
-                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=emulator.environment(),
-                **native.quiet_options())
-        finally:
-            if log is not subprocess.DEVNULL:
-                log.close()
+                   "send_stream_meta=false", "clipboard_autosync=true"]
+        if self.screen:
+            # The screen gets Android's taskbar, to open apps on it. Ending the session moves its apps back to the
+            # phone's own screen rather than closing them
+            width, height, density = self.screen
+            options += [f"new_display={width}x{height}/{density}", "vd_destroy_content=false",
+                        "vd_system_decorations=true"]
+        else:
+            # Only when it shows the phone's own screen does that screen have to stay on
+            options += ["stay_awake=true", "power_on=true"]
+        self.server = subprocess.Popen(
+            adb_command(self.serial, "shell", f"CLASSPATH={REMOTE_SERVER}", "app_process", "/",
+                        "com.genymobile.scrcpy.Server", SERVER_VERSION, *options),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=emulator.environment(),
+            **native.quiet_options())
+        threading.Thread(target=self.read_output, daemon=True).start()
         self.video = self.connect_video()
         # scrcpy takes its sockets in this order: video, audio, control
         if self.audio:
@@ -305,6 +326,25 @@ class Session:
         self.control = socket.create_connection(("127.0.0.1", self.port), timeout=5)
         self.control.settimeout(None)
         self.control.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+    def read_output(self):
+        """Copies the server's output to the log, picking out the id of the separate screen when it makes one"""
+        log = open(self.log, "ab") if self.log else None
+        try:
+            for line in self.server.stdout:
+                if log:
+                    log.write(line)
+                    log.flush()
+                match = re.search(rb"New display: .*\(id=(\d+)\)", line)
+                if match:
+                    self.display = int(match.group(1))
+                    self.display_ready.set()
+        except (OSError, ValueError):
+            pass
+        finally:
+            if log:
+                log.close()
+            self.display_ready.set()
 
     def connect_video(self):
         # adb accepts the connection before the server is listening and then drops it, so a connection only counts
@@ -395,13 +435,83 @@ class Session:
             self.adb("forward", "--remove", f"tcp:{self.port}", timeout=5)
 
 
+MILLISECOND = fractions.Fraction(1, 1000)
+
+
+class StreamRecorder:
+    """Writes the frames of a phone's stream to an mp4. Used for a separate screen, which the phone's own
+    screenrecord can't record. Encoding runs on its own thread and skips frames when it falls behind"""
+    FPS = 30
+
+    def __init__(self, file):
+        self.file = file
+        self.frames = queue.Queue(maxsize=8)
+        self.began = None
+        self.last = None
+        self.written = 0
+        self.thread = threading.Thread(target=self.write, daemon=True)
+        self.thread.start()
+
+    def add(self, frame):
+        now = time.monotonic()
+        if self.last is not None and now - self.last < 1 / self.FPS:
+            return
+        self.last = now
+        if self.began is None:
+            self.began = now
+        with contextlib.suppress(queue.Full):
+            self.frames.put_nowait((frame, int((now - self.began) * 1000)))
+
+    def write(self):
+        container = None
+        stream = None
+        try:
+            while True:
+                item = self.frames.get()
+                if item is None:
+                    break
+                frame, stamp = item
+                if container is None:
+                    container = av.open(str(self.file), "w")
+                    stream = container.add_stream("libx264", rate=self.FPS)
+                    # The first frame fixes the size. Turning the phone later squeezes its frames into it
+                    stream.width, stream.height = frame.width // 2 * 2, frame.height // 2 * 2
+                    stream.pix_fmt = "yuv420p"
+                    stream.options = {"preset": "veryfast", "crf": "23"}
+                out = frame.reformat(stream.width, stream.height, "yuv420p")
+                # Frames carry milliseconds. The encoder turns them into its own 1/30 s steps; giving the stream
+                # a millisecond clock as well makes the mp4 writer refuse the packets
+                out.pts = stamp
+                out.time_base = MILLISECOND
+                for packet in stream.encode(out):
+                    container.mux(packet)
+                self.written += 1
+            if stream:
+                for packet in stream.encode():
+                    container.mux(packet)
+        except (OSError, ValueError, av.error.FFmpegError):
+            self.written = 0
+        finally:
+            if container:
+                container.close()
+
+    def finish(self):
+        # The writer stops on its own after an error, so never wait on a full queue for it
+        with contextlib.suppress(queue.Full):
+            self.frames.put(None, timeout=5)
+        self.thread.join(15)
+        return self.written > 0
+
+
 class PhoneBridge:
     """What Bridge is to an emulator, for a real phone. The phone view, the controller, keymaps and macros talk to
     it the same way: input arrives as the emulator's own InputEvents, which also lets sync input and recorded
     macros work unchanged"""
 
-    def __init__(self, instance, log=None):
+    def __init__(self, instance, log=None, bring=None):
         self.instance = instance
+        # The app to move onto the separate screen once it's up, when the instance uses one
+        self.bring = bring
         self.outbox = queue.Queue()
         self.recording = None
         self.mirrors = []
@@ -422,7 +532,9 @@ class PhoneBridge:
         # Set once the stream stops on its own: the phone was unplugged or locked adb out, or the server quit
         self.ended = False
         self.speaker = None
-        self.session = Session(instance.serial, log)
+        self.recorder = None
+        screen = (instance.width, instance.height, instance.density) if instance.separate_screen else None
+        self.session = Session(instance.serial, log, screen=screen)
         self.ready = threading.Event()
         threading.Thread(target=self.run, daemon=True).start()
         threading.Thread(target=self.deliver, daemon=True).start()
@@ -439,6 +551,13 @@ class PhoneBridge:
             self.ended = True
             self.ready.set()
             return
+        if self.session.screen:
+            self.session.display_ready.wait(DISPLAY_WAIT)
+            if self.session.display is not None and not self.closed:
+                SCREENS[self.instance.serial] = self
+                if self.bring:
+                    threading.Thread(target=lambda: launch_on(self.instance.serial, self.bring,
+                                                              self.session.display), daemon=True).start()
         self.ready.set()
         threading.Thread(target=lambda: self.session.listen(self.message), daemon=True).start()
         if self.session.sound:
@@ -447,6 +566,8 @@ class PhoneBridge:
         self.ended = True
 
     def frame(self, frame):
+        if self.recorder:
+            self.recorder.add(frame)
         self.frame_size = (frame.width, frame.height)
         self.latest = frame
         self.waiting = frame
@@ -582,6 +703,9 @@ class PhoneBridge:
         self.target = None
 
     def screencap(self, timeout=20):
+        if self.session.display is not None:
+            # screencap only knows the phone's real screens, so a separate one is pictured from its stream
+            return self.frame_png()
         result = subprocess.run(adb_command(self.instance.serial, "exec-out", "screencap", "-p"),
                                 capture_output=True, timeout=timeout, env=emulator.environment(),
                                 **native.quiet_options())
@@ -591,6 +715,28 @@ class PhoneBridge:
 
     def screenshot(self):
         return self.screencap()
+
+    def start_recording(self, file):
+        self.stop_recording()
+        self.recorder = StreamRecorder(file)
+
+    def stop_recording(self):
+        """Finishes the recording from the stream, True when it saved at least one frame"""
+        recorder, self.recorder = self.recorder, None
+        return recorder.finish() if recorder else False
+
+    def frame_png(self):
+        from PySide6.QtCore import QBuffer, QIODevice
+        from PySide6.QtGui import QImage
+        latest = self.latest
+        if latest is None:
+            raise OSError("The phone hasn't sent a picture yet")
+        data, width, height = rgb_frame(latest)
+        image = QImage(data, width, height, width * 3, QImage.Format.Format_RGB888)
+        buffer = QBuffer()
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        image.save(buffer, "PNG")
+        return bytes(buffer.data())
 
     def scaled(self, width, height):
         """The last streamed frame, scaled to fit width by height, as a QImage"""
@@ -651,6 +797,9 @@ class PhoneBridge:
 
     def close(self):
         self.closed = True
+        if SCREENS.get(self.instance.serial) is self:
+            del SCREENS[self.instance.serial]
+        self.stop_recording()
         self.unwatch()
         self.outbox.put(None)
         self.arrived.set()
@@ -715,6 +864,42 @@ def screen_size(serial):
     except ValueError:
         return None
     return min(width, height), max(width, height), density
+
+
+def top_app(serial, display):
+    """The package in front on one of the phone's screens, by display id"""
+    code, output = emulator.run(adb_command(serial, "shell", "dumpsys", "activity", "activities"), 10)
+    if code != 0:
+        return None
+    return top_app_in(output, display)
+
+
+def top_app_in(dump, display):
+    section = None
+    for line in dump.splitlines():
+        heading = re.match(r"\s*Display #(\d+)", line)
+        if heading:
+            section = int(heading.group(1))
+            continue
+        if section == display and ("ResumedActivity" in line):
+            match = re.search(r"ActivityRecord\{\S+ u\d+ ([^/\s]+)/", line)
+            if match:
+                return match.group(1)
+    return None
+
+
+def launch_on(serial, package, display):
+    """Opens an app on one of the phone's screens. An app already running moves there as it is"""
+    code, output = emulator.run(adb_command(serial, "shell", "cmd", "package", "resolve-activity", "--brief",
+                                            "-a", "android.intent.action.MAIN", "-c",
+                                            "android.intent.category.LAUNCHER", package), 15)
+    component = output.split()[-1] if code == 0 and output.split() else ""
+    if "/" not in component:
+        return False
+    code, _ = emulator.run(adb_command(serial, "shell", "am", "start", "--display", str(display), "-a",
+                                       "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER",
+                                       "-n", component), 20)
+    return code == 0
 
 
 def android_version(serial):
@@ -799,7 +984,34 @@ class RealPhone(emulator.Emulator):
         pass
 
     def keep_awake(self):
-        self.adb("shell", "input", "keyevent", "KEYCODE_WAKEUP", timeout=10)
+        # With a separate screen the phone's own screen is its owner's to turn off
+        if self.display is None:
+            self.adb("shell", "input", "keyevent", "KEYCODE_WAKEUP", timeout=10)
+
+    @property
+    def screen(self):
+        return SCREENS.get(self.instance.serial)
+
+    @property
+    def display(self):
+        screen = self.screen
+        return screen.session.display if screen else None
+
+    def launch(self, package):
+        display = self.display
+        if display is None or not launch_on(self.instance.serial, package, display):
+            super().launch(package)
+
+    def open_url(self, url):
+        display = self.display
+        if display is None:
+            return super().open_url(url)
+        return self.adb("shell", "am", "start", "--display", str(display), "-a", "android.intent.action.VIEW",
+                        "-d", f"'{url}'", timeout=20)
+
+    def foreground_app(self):
+        display = self.display
+        return super().foreground_app() if display is None else top_app(self.instance.serial, display)
 
     def snapshots(self):
         return []
@@ -825,9 +1037,16 @@ class RealPhone(emulator.Emulator):
 
     def start_recording(self):
         self.stop_screen_recorder()
+        screen = self.screen
+        if screen:
+            self.recording.unlink(missing_ok=True)
+            screen.start_recording(self.recording)
+            return True
         self.adb("shell", "rm", "-f", self.REMOTE_RECORDING, timeout=10)
+        display = [] if self.display is None else ["--display-id", str(self.display)]
         self.recorder = subprocess.Popen(
-            adb_command(self.instance.serial, "shell", "screenrecord", "--time-limit", "180", self.REMOTE_RECORDING),
+            adb_command(self.instance.serial, "shell", "screenrecord", *display, "--time-limit", "180",
+                        self.REMOTE_RECORDING),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             env=emulator.environment(), **native.quiet_options())
         time.sleep(1)
@@ -844,6 +1063,12 @@ class RealPhone(emulator.Emulator):
                 recorder.kill()
 
     def stop_recording(self, destination):
+        screen = self.screen
+        if screen and screen.recorder:
+            if not screen.stop_recording():
+                return False
+            shutil.move(self.recording, destination)
+            return destination.exists()
         self.stop_screen_recorder()
         time.sleep(0.5)
         ok, _ = self.pull(self.REMOTE_RECORDING, destination)

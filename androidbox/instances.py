@@ -212,6 +212,9 @@ class Instance:
     # A real phone's adb serial (a USB serial number, or host:port over Wi-Fi). Set means this instance is that
     # phone, mirrored, rather than an emulator
     device: str = ""
+    # A real phone only: its game runs on a separate virtual screen that Androidbox shows, so the phone's own screen
+    # stays free to use
+    separate_screen: bool = False
     # A label shared by instances that are started and stopped together, from the window or the command line
     group: str = ""
     # The most of the whole PC's processor this instance may use, as a percentage. 0 means no limit
