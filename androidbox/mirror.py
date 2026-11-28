@@ -669,6 +669,9 @@ class RealPhone(emulator.Emulator):
     def stuck(self):
         return False
 
+    def hung(self):
+        return False
+
     def grpc_token(self):
         return "phone" if self.active else None
 

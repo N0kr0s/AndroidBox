@@ -418,7 +418,8 @@ instead. Add one on the first-run screen with **Slow or blocked? Use a mirror**,
 **Download mirrors** on the **All instances** page, one web address per line, for example
 `https://mirrors.cloud.tencent.com/AndroidSDK/`. Mirrors are tried in order after Google, for both the
 package list and the downloads, and a download that stops partway carries on from a different source.
-Every package is still checked against its SHA-1 checksum, whichever source it came from.
+Every package is still checked against its SHA-1 checksum, whichever source it came from. Which source each
+file came from, and whether its checksum matched, goes in `downloads.log`, which **Diagnostics** includes.
 
 <p align="center"><img src="docs/setup.png" alt="The first-run screen, with a link to use a download mirror" width="420"></p>
 
@@ -459,8 +460,9 @@ Androidbox stops registering its own copy.
 - Rotate, shake, volume and GPS location
 - Full screen, an FPS counter that also shows how much processor and memory the emulator uses, and eco
   mode for idle games
-- **Diagnostics**: one button saves Android's log, an instance's settings, a network check and a plain
-  summary of anything that looks wrong, such as an ARM translator crash, to a zip you can attach to a bug report
+- **Diagnostics**: one button saves Android's log, an instance's settings, a network check, the download log
+  and a plain summary of anything that looks wrong, such as an ARM translator crash or a missing Android image
+  file, to a zip you can attach to a bug report
 - Move everything Androidbox stores to another drive when your C: drive runs short
 - Automatic updates that download in the background, with a check for new releases that you can turn off
 
@@ -620,6 +622,18 @@ game's own code exiting, not a crash in Android. Androidbox can't fix that, and 
 the emulator from a game: that would mean getting around the game's own protection and its terms of
 service. Other games that do the same include Pokémon GO. Try the game on a real phone, or on Google Play
 Games on PC if the publisher supports it.
+
+</details>
+
+<details>
+<summary><b>Android stays on Starting… and never finishes</b></summary>
+
+The first start of a new instance takes a few minutes at most. If Android still hasn't finished after 15
+minutes (30 for Android 4.1), Androidbox stops it and says so, rather than leaving it on **Starting…**.
+Press **Save diagnostics** on that screen and attach the zip to an
+[issue](https://github.com/Wolklaw/Androidbox/issues/new/choose): it has the emulator's own log, which usually
+says why, and whether the Android image's files are all there. An image with missing files is downloaded again
+the next time you start the instance.
 
 </details>
 

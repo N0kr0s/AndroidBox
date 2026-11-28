@@ -257,6 +257,13 @@ class StateView(QWidget):
             title, text = "Starting Android…", "This takes a few seconds, or up to a minute on the very first start."
         elif state == "stopping":
             title, text = "Shutting down…", "Android is saving its state so it resumes quickly next time."
+        elif state == "crashed" and controller.boot_failed:
+            title, text = "Android didn't finish starting", ("It was still starting after several minutes, so "
+                                                             "Androidbox stopped it. Save diagnostics and attach "
+                                                             "them to an issue on GitHub so it can be looked into.")
+            reason = self.crash_reason(controller.instance)
+            if reason:
+                text = f"{reason[0]}. {reason[1]}"
         elif state == "crashed":
             title, text = "Android stopped unexpectedly", "The log may say why. Starting again usually fixes it."
             reason = self.crash_reason(controller.instance)

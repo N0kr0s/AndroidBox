@@ -63,6 +63,8 @@ class Controller(QObject):
         self.phone_failure = None
         self.token = None
         self.phase = "off"
+        # Set when a start never finished and was stopped, so the page says so until the next start
+        self.boot_failed = False
         self.stopping = False
         self.epoch = 0
         self.checking = False
@@ -131,9 +133,9 @@ class Controller(QObject):
                 if self.phase == "on" or self.emulator.booted():
                     phase = "on"
                 else:
-                    phase = "stuck" if self.emulator.stuck() else "booting"
+                    phase = "stuck" if self.emulator.stuck() else "hung" if self.emulator.hung() else "booting"
             else:
-                phase = "crashed" if self.emulator.crashed() else "off"
+                phase = "crashed" if self.boot_failed or self.emulator.crashed() else "off"
             package = self.package
             if phase == "on" and wants_package:
                 package = self.emulator.foreground_app() or package
@@ -168,6 +170,10 @@ class Controller(QObject):
         if phase == "stuck":
             self.notify.emit(f"{self.instance.name}: Quick Boot stalled, doing a full restart", "text")
             self.stop(then=lambda: self.start(fresh=True))
+            return
+        if phase == "hung":
+            self.notify.emit(f"{self.instance.name}: Android didn't finish starting, so it was stopped", "bad")
+            self.stop(then=self.give_up_boot)
             return
         ready = phase == "on" and self.phase != "on"
         moved = phase != self.phase
@@ -322,12 +328,18 @@ class Controller(QObject):
             self.image_missing.emit()
             return
         self.epoch += 1
+        self.boot_failed = False
         if self.instance.wipe_next:
             wipe = True
             self.instance.wipe_next = False
             self.save()
         self.emulator.start(wipe, fresh)
         self.phase = "booting"
+        self.changed.emit()
+
+    def give_up_boot(self):
+        self.boot_failed = True
+        self.phase = "crashed"
         self.changed.emit()
 
     def stop(self, then=None):
