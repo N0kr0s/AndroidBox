@@ -17,6 +17,10 @@ AD_BLOCKING_DNS = "dns.adguard-dns.com"
 # every running instance, so Androidbox keeps its own
 ADB_SERVER_PORT = "5137"
 QUICK_BOOT_LIMIT = 45
+# A full start that still hasn't finished after this long won't: the first start of a new image takes a few
+# minutes at most, and the emulated ARM phone for Android 4.1 is the slowest by far
+COLD_BOOT_LIMIT = 15 * 60
+LEGACY_COLD_BOOT_LIMIT = 30 * 60
 APP_PACKAGES = {".apk", ".apks", ".xapk", ".apkm"}
 # The Android 4.1 guest's only input device is the emulator's keyboard, and the kernel drops any key it
 # didn't declare, which includes the Linux gamepad codes (BTN_A and friends). It does declare these spare
@@ -216,6 +220,12 @@ class Emulator:
 
     def stuck(self):
         return self.quick_boot and time.monotonic() - self.started > QUICK_BOOT_LIMIT
+
+    def hung(self):
+        """Whether a full start made by this Androidbox has run so long that it won't finish. One already running
+        when Androidbox opened has no known start time, so it is left alone"""
+        limit = LEGACY_COLD_BOOT_LIMIT if installer.needs_legacy_emulator(self.instance.api) else COLD_BOOT_LIMIT
+        return bool(self.started) and not self.quick_boot and time.monotonic() - self.started > limit
 
     def grpc_token(self):
         found = []
