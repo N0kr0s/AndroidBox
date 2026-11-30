@@ -1,7 +1,12 @@
 import io
+import os
 import struct
+import tempfile
 import unittest
 from unittest import mock
+
+# Before androidbox is imported, so a run that starts with this file never touches the real data folder
+os.environ.setdefault("ANDROIDBOX_HOME", tempfile.mkdtemp(prefix="androidbox-test-"))
 
 from androidbox import instances, mirror
 from androidbox.proto import emulator_controller_pb2 as pb
@@ -163,3 +168,41 @@ Display #0 (activities from top to bottom):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+MDNS = """List of discovered mdns services
+adb-38091FDJG0085Q-52gJe0	_adb-tls-connect._tcp	192.168.0.197:39283
+adb-38091FDJG0085Q-52gJe0	_adb-tls-pairing._tcp	192.168.0.197:37001
+adb-OTHERPHONE-aaaaaa	_adb-tls-connect._tcp	192.168.0.50:41000
+"""
+
+
+class NewPort(unittest.TestCase):
+    def test_finds_the_new_port_on_the_same_host(self):
+        with mock.patch.object(mirror.emulator, "run", return_value=(0, MDNS)):
+            self.assertEqual(mirror.moved_to("192.168.0.197:40845"), "192.168.0.197:39283")
+
+    def test_pairing_service_and_other_phones_left_out(self):
+        with mock.patch.object(mirror.emulator, "run", return_value=(0, MDNS)):
+            self.assertEqual(mirror.wireless_phones(), ["192.168.0.197:39283", "192.168.0.50:41000"])
+
+    def test_nothing_when_unknown_or_unchanged(self):
+        with mock.patch.object(mirror.emulator, "run", return_value=(0, MDNS)):
+            self.assertIsNone(mirror.moved_to("192.168.0.197:39283"))
+            self.assertIsNone(mirror.moved_to("192.168.0.9:5555"))
+        with mock.patch.object(mirror.emulator, "run", return_value=(1, "")):
+            self.assertIsNone(mirror.moved_to("192.168.0.197:40845"))
+
+    def test_start_moves_the_phone_to_the_new_port(self):
+        phone = mirror.RealPhone(instances.Instance(id="box1", name="Phone", slot=1, device="192.168.0.197:40845"))
+        tried = []
+
+        def connect(address):
+            tried.append(address)
+            return address.endswith(":39283"), ""
+        with mock.patch.object(mirror, "connect", side_effect=connect), \
+                mock.patch.object(mirror, "moved_to", return_value="192.168.0.197:39283"):
+            phone.reconnect()
+        self.assertEqual(tried, ["192.168.0.197:40845", "192.168.0.197:39283"])
+        self.assertEqual(phone.instance.device, "192.168.0.197:39283")
+        self.assertTrue(phone.moved)

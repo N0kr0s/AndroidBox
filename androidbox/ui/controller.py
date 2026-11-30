@@ -166,6 +166,9 @@ class Controller(QObject):
     def apply(self, phase, package, token, sample, missing, epoch):
         if epoch != self.epoch or self.stopping:
             return
+        if getattr(self.emulator, "moved", False):
+            self.emulator.moved = False
+            self.save()
         self.measure(sample)
         if phase == "stuck":
             self.notify.emit(f"{self.instance.name}: Quick Boot stalled, doing a full restart", "text")
