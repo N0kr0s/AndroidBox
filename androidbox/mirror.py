@@ -841,6 +841,23 @@ def connect(address):
     return ok, emulator.last_line(output)
 
 
+def wireless_phones():
+    """[host:port] for every phone on this network announcing Wi-Fi debugging, which adb finds by mDNS"""
+    code, output = emulator.run([str(paths.ADB), "mdns", "services"], 10)
+    if code != 0:
+        return []
+    return [line.split()[-1] for line in output.splitlines()
+            if len(line.split()) >= 3 and line.split()[1].startswith("_adb-tls-connect") and ":" in line.split()[-1]]
+
+
+def moved_to(address):
+    """Where a phone at host:port went: Android picks a new port each time Wi-Fi debugging is turned on, so a saved
+    address goes stale. The one phone announcing itself on the same host with another port, or None"""
+    host = address.rpartition(":")[0]
+    others = {found for found in wireless_phones() if found.rpartition(":")[0] == host and found != address}
+    return others.pop() if len(others) == 1 else None
+
+
 def pair(address, code):
     """(ok, message) for Android 11+'s wireless debugging pairing, with the six-digit code the phone shows"""
     result, output = emulator.run([str(paths.ADB), "pair", address.strip(), code.strip()], 30)
@@ -916,6 +933,8 @@ class RealPhone(emulator.Emulator):
         super().__init__(instance)
         self.active = False
         self.recorder = None
+        # Set when the phone was found on a new port, for whoever keeps the saved instances to save it
+        self.moved = False
 
     @property
     def wireless(self):
@@ -925,7 +944,15 @@ class RealPhone(emulator.Emulator):
         self.active = True
         self.started = time.monotonic()
         if self.wireless:
-            threading.Thread(target=lambda: connect(self.instance.device), daemon=True).start()
+            threading.Thread(target=self.reconnect, daemon=True).start()
+
+    def reconnect(self):
+        if connect(self.instance.device)[0]:
+            return
+        address = moved_to(self.instance.device)
+        if address and connect(address)[0]:
+            self.instance.device = address
+            self.moved = True
 
     def stop(self):
         self.active = False
